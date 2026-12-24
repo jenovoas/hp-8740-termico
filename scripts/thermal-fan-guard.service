@@ -1,0 +1,13 @@
+[Unit]
+Description=Curva moderada de ventilador (HP 15-dk1xxx, EC 0x14)
+After=systemd-modules-load.service
+
+[Service]
+Type=simple
+ExecStart=/usr/local/sbin/thermal-fan-guard
+ExecStopPost=/usr/local/sbin/hp-fan-kick
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target

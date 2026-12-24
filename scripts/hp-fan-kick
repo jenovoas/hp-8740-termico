@@ -1,0 +1,25 @@
+#!/bin/bash
+# Restaura el control automatico del firmware del EC (quita el override FNSW).
+# ec_sys es builtin y cada arranque vuelve a write_support=N: hay que habilitar
+# la escritura antes de tocar registros, si no el write falla con EINVAL.
+set -u
+EC=/sys/kernel/debug/ec/ec0/io
+WS=/sys/module/ec_sys/parameters/write_support
+
+[ -e "$EC" ] || { echo "hp-fan-kick: EC no disponible"; exit 0; }
+if [ -e "$WS" ] && [ "$(cat "$WS" 2>/dev/null)" != "Y" ]; then
+    echo Y > "$WS" 2>/dev/null || { echo "hp-fan-kick: no se pudo habilitar escritura EC" >&2; exit 1; }
+fi
+
+python3 - "$EC" <<'PY'
+import os, sys
+fd = os.open(sys.argv[1], os.O_RDWR)
+def rd(o):
+    os.lseek(fd, o, os.SEEK_SET); return os.read(fd, 1)[0]
+def wr(o, v):
+    os.lseek(fd, o, os.SEEK_SET); os.write(fd, bytes([v]))
+wr(0x0F, rd(0x0F) & ~0x08)   # quitar FNSW (override manual)
+wr(0x14, 0xFF)               # PWM auto del firmware
+print(f"hp-fan-kick: auto 0x0F=0x{rd(0x0F):02x} 0x14={rd(0x14)}")
+os.close(fd)
+PY

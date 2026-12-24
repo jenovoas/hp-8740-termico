@@ -1,0 +1,16 @@
+[Unit]
+Description=Límite RAPL de 20 W para el perfil balanced de ifenix
+Wants=power-profiles-daemon.service
+After=power-profiles-daemon.service
+StartLimitIntervalSec=60
+StartLimitBurst=5
+
+[Service]
+Type=simple
+ExecStart=/usr/local/sbin/ifenix-cachyos-rapl run
+Restart=on-failure
+RestartSec=2
+TimeoutStopSec=10
+
+[Install]
+WantedBy=graphical.target

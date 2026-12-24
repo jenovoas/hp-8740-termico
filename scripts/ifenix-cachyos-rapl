@@ -1,0 +1,140 @@
+#!/usr/bin/python3
+"""Mantiene PL1/PL2 en 20 W por MSR y MMIO mientras PPD anuncia balanced."""
+
+import argparse
+import fcntl
+import json
+from pathlib import Path
+import signal
+import subprocess
+from threading import Event
+import time
+
+
+BUS = "org.freedesktop.UPower.PowerProfiles"
+ZONES = tuple(Path("/sys/class/powercap") / name for name in ("intel-rapl:0", "intel-rapl-mmio:0"))
+LIMITS = tuple(zone / f"constraint_{i}_power_limit_uw" for zone in ZONES for i in (0, 1))
+BALANCED = (20_000_000,) * 4
+BACKUP = Path("/var/lib/ifenix-cachyos-rapl/original-uw.json")
+LOCK = Path("/run/lock/ifenix-cachyos-rapl.lock")
+
+
+def profile():
+    reply = subprocess.check_output(
+        ["busctl", "--timeout=2s", "get-property", BUS, "/org/freedesktop/UPower/PowerProfiles",
+         BUS, "ActiveProfile"], text=True, timeout=3
+    ).strip()
+    names = {"s \"balanced\"": "balanced", "s \"power-saver\"": "power-saver",
+             "s \"performance\"": "performance"}
+    if reply not in names:
+        raise ValueError(f"perfil PPD desconocido: {reply!r}")
+    return names[reply]
+
+
+def read_limits():
+    return tuple(int(path.read_text()) for path in LIMITS)
+
+
+def apply_limits(values):
+    errors = []
+    for path, desired in zip(LIMITS, values, strict=True):
+        try:
+            if int(path.read_text()) != desired:
+                path.write_text(f"{desired}\n")
+            if int(path.read_text()) != desired:
+                errors.append(f"{path}: no confirmó {desired} µW")
+        except OSError as exc:
+            errors.append(str(exc))
+    if errors:
+        raise RuntimeError("\n".join(errors))
+
+
+def saved_limits():
+    values = json.loads(BACKUP.read_text())
+    if len(values) != 4 or any(type(value) is not int or value < 0 for value in values):
+        raise ValueError(f"respaldo RAPL inválido en {BACKUP}")
+    return tuple(values)
+
+
+def capture_backup():
+    if any((zone / "enabled").read_text().strip() != "1" for zone in ZONES):
+        raise RuntimeError("MSR y MMIO deben estar activos")
+    active = profile()
+    BACKUP.parent.mkdir(mode=0o700, exist_ok=True)
+    if not BACKUP.exists():
+        values = read_limits()
+        staging = BACKUP.with_suffix(".tmp")
+        with staging.open("w") as stream:
+            json.dump(values, stream)
+            stream.write("\n")
+        staging.replace(BACKUP)
+    print(f"Perfil {active}. Valores de reversión en {BACKUP}: {saved_limits()}", flush=True)
+
+
+def run():
+    stop = Event()
+
+    def terminate(_signum, _frame):
+        stop.set()
+
+    signal.signal(signal.SIGTERM, terminate)
+    signal.signal(signal.SIGINT, terminate)
+    before = None
+    try:
+        while not stop.is_set():
+            if profile() == "balanced":
+                entering = before is None
+                if entering:
+                    before = read_limits()
+                apply_limits(BALANCED)
+                if entering:
+                    print(f"balanced: aplicado {BALANCED} µW en MSR y MMIO", flush=True)
+            elif before is not None:
+                apply_limits(before)
+                before = None
+            stop.wait(2)
+    finally:
+        if before is not None:
+            apply_limits(before)
+
+
+def check():
+    for _ in range(8):
+        active = profile()
+        values = read_limits()
+        if active != "balanced" or values == BALANCED:
+            print(f"Perfil {active}. PL1/PL2 en MSR y MMIO: {values} µW", flush=True)
+            return
+        time.sleep(1)
+    raise RuntimeError(f"balanced no confirmó {BALANCED} µW, lectura: {values}")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("action", choices=("backup", "run", "restore", "check"))
+    action = parser.parse_args().action
+    if Path("/sys/class/dmi/id/board_name").read_text().strip() != "8740":
+        raise SystemExit("se requiere un HP 8740")
+    if action == "check":
+        check()
+        return
+    if action == "backup" and BACKUP.exists():
+        capture_backup()
+        return
+    try:
+        with LOCK.open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            if action == "run":
+                run()
+            elif action == "backup":
+                capture_backup()
+            else:
+                original = saved_limits()
+                apply_limits(original)
+                print(f"Restaurado y verificado: {read_limits()} µW", flush=True)
+    except BlockingIOError as exc:
+        raise SystemExit("detén ifenix-cachyos-rapl.service antes de restaurar") from exc
+
+
+if __name__ == "__main__":
+    main()

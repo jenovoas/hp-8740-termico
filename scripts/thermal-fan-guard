@@ -1,0 +1,177 @@
+#!/usr/bin/python3
+"""Curva moderada de AMBOS ventiladores + telemetría para Waybar.
+
+  Fan 1 (CPU): EC 0x14 (PWM, 19..53) con override 0x0F bit3.
+  Fan 2 (GPU): ECMM en 0xFC7E0929 (0..100 %), control independiente.
+
+Objetivo: sostener ~70-75 C con ambos ventiladores en nivel moderado
+(no máximos). Por debajo de EXIT_C devuelve todo al firmware (auto).
+Publica en /run/thermal-fan: "nivel1 fan2_pct".
+"""
+import mmap
+import os
+import signal
+import time
+
+EC = '/sys/kernel/debug/ec/ec0/io'
+HWMON = '/sys/class/hwmon'
+FANFILE = '/run/thermal-fan'
+WS = '/sys/module/ec_sys/parameters/write_support'
+ECMM_BASE = 0xFC7E0000
+ECMM_FAN2 = 0x929
+
+# (temp, fan1_pwm 19..53, fan2_pct 0..100)
+# Fan 1 con tope 50: con 55..71 el dueño oyó parar el ventilador derecho (2026-11-15).
+CURVE = ((55, 30, 25), (60, 34, 35), (65, 38, 45), (70, 42, 58), (75, 46, 70), (80, 48, 80), (85, 50, 90), (95, 50, 100))
+EXIT_C = -1000.0  # nunca vuelve al auto del firmware: ambos ventiladores siempre en marcha
+MIN_MANUAL_SECS = 20.0
+
+running = True
+
+
+def rd(fd, off):
+    os.lseek(fd, off, os.SEEK_SET)
+    return os.read(fd, 1)[0]
+
+
+def wr(fd, off, val):
+    os.lseek(fd, off, os.SEEK_SET)
+    os.write(fd, bytes([val]))
+
+
+def coretemp_path():
+    try:
+        for h in sorted(os.listdir(HWMON)):
+            p = os.path.join(HWMON, h)
+            try:
+                if open(os.path.join(p, 'name')).read().strip() != 'coretemp':
+                    continue
+                int(open(os.path.join(p, 'temp1_input')).read().strip())
+                return os.path.join(p, 'temp1_input')
+            except Exception:
+                continue
+    except Exception:
+        pass
+    return None
+
+
+def read_temp(path):
+    try:
+        return int(open(path).read().strip()) / 1000.0
+    except Exception:
+        return 99.0
+
+
+def step(temp):
+    for threshold, pwm1, pct2 in CURVE:
+        if temp < threshold:
+            return pwm1, pct2
+    return CURVE[-1][1], CURVE[-1][2]
+
+
+def stop(*_args):
+    global running
+    running = False
+
+
+def main():
+    try:
+        mfd = os.open('/dev/mem', os.O_RDWR | os.O_SYNC)
+        try:
+            mm = mmap.mmap(mfd, 4096, mmap.MAP_SHARED,
+                           mmap.PROT_READ | mmap.PROT_WRITE, offset=ECMM_BASE)
+        finally:
+            os.close(mfd)
+    except OSError as exc:
+        raise SystemExit(f'guard: sin ECMM para Fan 2: {exc}') from exc
+
+    with mm:
+        try:
+            if open(WS).read().strip() != 'Y':
+                open(WS, 'w').write('Y\n')
+        except OSError as exc:
+            raise SystemExit(f'guard: sin escritura EC: {exc}') from exc
+
+        fd = os.open(EC, os.O_RDWR)
+        try:
+            run_guard(fd, mm, coretemp_path())
+        finally:
+            os.close(fd)
+
+
+def run_guard(fd, mm, path):
+    original_fan2 = mm[ECMM_FAN2]
+    fan2_written = False
+    manual = False
+    cool_since = None
+    smooth = None
+    lost = 0          # veces que el EC apagó el bit manual (p. ej. tras suspender)
+    lost_log = -1e9   # última vez que se anotó en el journal
+    signal.signal(signal.SIGTERM, stop)
+    signal.signal(signal.SIGINT, stop)
+    try:
+        while running:
+            raw = read_temp(path)
+            smooth = raw if smooth is None else 0.6 * smooth + 0.4 * raw
+            temp = smooth
+            now = time.monotonic()
+            pwm1, pct2 = step(temp)
+
+            if not manual:
+                # Fan 2 debe aceptar la primera escritura antes de activar FNSW.
+                mm[ECMM_FAN2] = pct2
+                fan2_written = True
+                manual = True
+                cool_since = None
+                wr(fd, 0x0F, rd(fd, 0x0F) | 0x08)
+                print(f'guard: manual ({temp:.1f} C)', flush=True)
+            else:
+                mm[ECMM_FAN2] = pct2
+
+            if manual:
+                # El EC puede apagar el bit 3 de 0x0F (visto tras suspender): sin él
+                # ignora 0x14 y el ventilador derecho queda en el auto del firmware.
+                if not rd(fd, 0x0F) & 0x08:
+                    wr(fd, 0x0F, rd(fd, 0x0F) | 0x08)
+                    lost += 1
+                    if now - lost_log >= 60.0:
+                        print(f'guard: bit manual apagado por el EC, reactivado '
+                              f'({temp:.1f} C, {lost} veces desde el arranque)', flush=True)
+                        lost_log = now
+                wr(fd, 0x14, pwm1)
+                if temp <= EXIT_C:
+                    cool_since = cool_since if cool_since is not None else now
+                    if now - cool_since >= MIN_MANUAL_SECS:
+                        wr(fd, 0x0F, rd(fd, 0x0F) & ~0x08)
+                        wr(fd, 0x14, 0xFF)
+                        manual = False
+                        cool_since = None
+                        mm[ECMM_FAN2] = original_fan2
+                        fan2_written = False
+                        print(f'guard: auto ({temp:.1f} C)', flush=True)
+                else:
+                    cool_since = None
+
+            fan1 = rd(fd, 0x11)
+            fan2 = mm[ECMM_FAN2]
+            try:
+                with open(FANFILE, 'w') as f:
+                    f.write(f'{fan1} {fan2}\n')
+            except Exception:
+                pass
+
+            time.sleep(2)
+    finally:
+        try:
+            if manual:
+                wr(fd, 0x0F, rd(fd, 0x0F) & ~0x08)
+                wr(fd, 0x14, 0xFF)
+        finally:
+            if fan2_written:
+                mm[ECMM_FAN2] = original_fan2
+        if manual or fan2_written:
+            print('guard: control devuelto al firmware', flush=True)
+
+
+if __name__ == '__main__':
+    main()
